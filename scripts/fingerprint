@@ -1,0 +1,325 @@
+#!/bin/bash
+# scripts/fingerprint
+# Cygwin script to manage Goodix fingerprint device USB attachment/detachment
+
+set -e  # Exit on any error
+
+# Configuration
+DEVICE_VID="27c6"
+DEVICE_PID="63ac"
+DEVICE_NAME="Goodix MOC Fingerprint"
+EXPECTED_BUSID="1-10"
+
+# Colors for output (Cygwin compatible)
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Usage function
+usage() {
+    echo "Usage: $0 [--attach|--detach]"
+    echo
+    echo "Manage Goodix fingerprint device USB passthrough for WSL development"
+    echo
+    echo "Options:"
+    echo "  --attach    Bind and attach the fingerprint device to WSL"
+    echo "  --detach    Detach and unbind the fingerprint device from WSL"
+    echo
+    echo "Device: $DEVICE_VID:$DEVICE_PID ($DEVICE_NAME)"
+    exit 1
+}
+
+# Function to run usbipd commands (Cygwin native)
+run_usbipd() {
+    local cmd="$1"
+    echo -e "${BLUE}Running:${NC} usbipd $cmd"
+    
+    # In Cygwin, we can run Windows executables directly
+    if command -v usbipd.exe >/dev/null 2>&1; then
+        usbipd.exe $cmd 2>&1
+    elif [ -f "/c/Program Files/usbipd-win/usbipd.exe" ]; then
+        "/c/Program Files/usbipd-win/usbipd.exe" $cmd 2>&1
+    elif [ -f "/c/Program Files (x86)/usbipd-win/usbipd.exe" ]; then
+        "/c/Program Files (x86)/usbipd-win/usbipd.exe" $cmd 2>&1
+    else
+        echo -e "${RED}✗ usbipd.exe not found${NC}"
+        echo "Make sure usbipd-win is installed and in PATH"
+        exit 1
+    fi
+}
+
+# Function to get device info
+get_device_info() {
+    local device_list=$(run_usbipd "list")
+    echo "$device_list"
+    
+    if echo "$device_list" | grep -q "$DEVICE_VID:$DEVICE_PID"; then
+        # Extract BUSID and state
+        local device_line=$(echo "$device_list" | grep "$DEVICE_VID:$DEVICE_PID")
+        BUSID=$(echo "$device_line" | awk '{print $1}')
+        DEVICE_STATE=$(echo "$device_line" | awk '{print $NF}')
+        return 0
+    else
+        return 1
+    fi
+}
+
+# Function to attach device
+attach_device() {
+    echo -e "${BLUE}=== Attaching Goodix Fingerprint Device ===${NC}"
+    echo "Target Device: $DEVICE_VID:$DEVICE_PID ($DEVICE_NAME)"
+    echo
+    
+    # Step 1: Check device availability
+    echo -e "${YELLOW}Step 1: Checking device availability...${NC}"
+    if ! get_device_info; then
+        echo -e "${RED}✗ Goodix device not found${NC}"
+        echo "Make sure the fingerprint reader is working in Windows first."
+        exit 1
+    fi
+    
+    echo -e "${GREEN}✓ Goodix device found${NC}"
+    echo "BUSID: $BUSID"
+    echo "Current state: $DEVICE_STATE"
+    echo
+    
+    # Step 2: Handle different states
+    case "$DEVICE_STATE" in
+        "Attached")
+            echo -e "${GREEN}✓ Device already attached to WSL${NC}"
+            echo "Device is ready for use!"
+            verify_attachment
+            return 0
+            ;;
+        "shared")
+            echo -e "${YELLOW}Device is bound, proceeding to attach...${NC}"
+            ;;
+        "Not")
+            echo -e "${YELLOW}Device needs to be bound first${NC}"
+            ;;
+        *)
+            echo -e "${YELLOW}Unknown state: $DEVICE_STATE${NC}"
+            ;;
+    esac
+    
+    # Step 3: Bind device if needed
+    if [ "$DEVICE_STATE" != "Attached" ] && [ "$DEVICE_STATE" != "shared" ]; then
+        echo -e "${YELLOW}Step 2: Binding device...${NC}"
+        local bind_result=$(run_usbipd "bind --busid $BUSID")
+        echo "$bind_result"
+        
+        if echo "$bind_result" | grep -q -i "error\|failed"; then
+            echo -e "${RED}✗ Failed to bind device${NC}"
+            echo "Make sure you're running this script with administrator privileges"
+            exit 1
+        else
+            echo -e "${GREEN}✓ Device bound successfully${NC}"
+        fi
+        echo
+    fi
+    
+    # Step 4: Attach device to WSL
+    echo -e "${YELLOW}Step 3: Attaching device to WSL...${NC}"
+    local attach_result=$(run_usbipd "attach --wsl --busid $BUSID")
+    echo "$attach_result"
+    
+    if echo "$attach_result" | grep -q -i "error\|failed"; then
+        echo -e "${RED}✗ Failed to attach device${NC}"
+        echo "Common issues:"
+        echo "- WSL2 not running (try: wsl --status)"
+        echo "- Device already in use"
+        echo "- Insufficient permissions"
+        exit 1
+    else
+        echo -e "${GREEN}✓ Device attached successfully${NC}"
+    fi
+    echo
+    
+    # Step 5: Verify attachment
+    verify_attachment
+}
+
+# Function to detach device
+detach_device() {
+    echo -e "${BLUE}=== Detaching Goodix Fingerprint Device ===${NC}"
+    echo "Target Device: $DEVICE_VID:$DEVICE_PID ($DEVICE_NAME)"
+    echo
+    
+    # Step 1: Check device status
+    echo -e "${YELLOW}Step 1: Checking device status...${NC}"
+    if ! get_device_info; then
+        echo -e "${RED}✗ Goodix device not found${NC}"
+        exit 1
+    fi
+    
+    echo -e "${GREEN}✓ Goodix device found${NC}"
+    echo "BUSID: $BUSID"
+    echo "Current state: $DEVICE_STATE"
+    echo
+    
+    # Step 2: Determine what needs to be done
+    local needs_detach=false
+    local needs_unbind=false
+    
+    case "$DEVICE_STATE" in
+        "Attached")
+            echo -e "${YELLOW}Device is attached to WSL - will detach and unbind${NC}"
+            needs_detach=true
+            needs_unbind=true
+            ;;
+        "shared")
+            echo -e "${YELLOW}Device is bound but not attached - will unbind${NC}"
+            needs_detach=false
+            needs_unbind=true
+            ;;
+        "Not")
+            echo -e "${GREEN}✓ Device is already unbound${NC}"
+            echo "Nothing to do!"
+            return 0
+            ;;
+        *)
+            echo -e "${YELLOW}Unknown state: $DEVICE_STATE${NC}"
+            echo "Will attempt to detach and unbind anyway..."
+            needs_detach=true
+            needs_unbind=true
+            ;;
+    esac
+    echo
+    
+    # Step 3: Detach from WSL if needed
+    if [ "$needs_detach" = true ]; then
+        echo -e "${YELLOW}Step 2: Detaching device from WSL...${NC}"
+        local detach_result=$(run_usbipd "detach --busid $BUSID")
+        echo "$detach_result"
+        
+        if echo "$detach_result" | grep -q -i "error\|failed"; then
+            echo -e "${YELLOW}⚠ Detach may have failed, continuing with unbind...${NC}"
+        else
+            echo -e "${GREEN}✓ Device detached from WSL${NC}"
+        fi
+        
+        # Wait for detachment to complete
+        sleep 2
+        echo
+    fi
+    
+    # Step 4: Unbind device if needed
+    if [ "$needs_unbind" = true ]; then
+        echo -e "${YELLOW}Step 3: Unbinding device...${NC}"
+        local unbind_result=$(run_usbipd "unbind --busid $BUSID")
+        echo "$unbind_result"
+        
+        if echo "$unbind_result" | grep -q -i "error\|failed"; then
+            echo -e "${YELLOW}⚠ Unbind may have failed${NC}"
+        else
+            echo -e "${GREEN}✓ Device unbound${NC}"
+        fi
+        echo
+    fi
+    
+    # Step 5: Verify final state
+    echo -e "${YELLOW}Step 4: Verifying final state...${NC}"
+    sleep 1
+    
+    if get_device_info; then
+        echo "Final state: $DEVICE_STATE"
+        case "$DEVICE_STATE" in
+            "shared")
+                echo -e "${YELLOW}⚠ Device is still bound${NC}"
+                ;;
+            "Not")
+                echo -e "${GREEN}✓ Device successfully unbound${NC}"
+                ;;
+            "Attached")
+                echo -e "${RED}✗ Device still attached${NC}"
+                ;;
+        esac
+    fi
+    
+    echo
+    echo -e "${GREEN}=== Detachment Process Complete ===${NC}"
+    echo "The Goodix fingerprint device should now be available for normal Windows use."
+}
+
+# Function to verify attachment in WSL
+verify_attachment() {
+    echo -e "${YELLOW}Step 4: Verifying attachment...${NC}"
+    sleep 2  # Wait for device recognition
+    
+    # Check Windows side
+    echo "Windows verification:"
+    if get_device_info; then
+        echo "Status: $DEVICE_STATE on $BUSID"
+    fi
+    echo
+    
+    # Check WSL side if available
+    echo "WSL verification:"
+    echo "To verify in WSL/Linux, run these commands:"
+    echo "  lsusb | grep -i goodix"
+    echo "  ls /sys/class/hidraw/"
+    echo "  ./scripts/analyze-device.sh"
+    echo
+    
+    echo -e "${GREEN}=== Attachment Complete ===${NC}"
+    echo "Your Goodix fingerprint device should now be available in WSL."
+    echo
+    echo "Next steps:"
+    echo "1. Switch to your WSL/Linux environment"
+    echo "2. Run: lsusb | grep -i goodix"
+    echo "3. Run: ./scripts/analyze-device.sh"
+    echo "4. Start kernel driver development"
+}
+
+# Function to show current status
+show_status() {
+    echo -e "${BLUE}=== Goodix Fingerprint Device Status ===${NC}"
+    echo "Target Device: $DEVICE_VID:$DEVICE_PID ($DEVICE_NAME)"
+    echo
+    
+    if get_device_info; then
+        echo -e "${GREEN}✓ Device found${NC}"
+        echo "BUSID: $BUSID"
+        echo "State: $DEVICE_STATE"
+        
+        case "$DEVICE_STATE" in
+            "Attached")
+                echo -e "${GREEN}Status: Ready for WSL development${NC}"
+                ;;
+            "shared")
+                echo -e "${YELLOW}Status: Bound but not attached${NC}"
+                echo "Run: $0 --attach"
+                ;;
+            "Not")
+                echo -e "${BLUE}Status: Available for Windows use${NC}"
+                echo "Run: $0 --attach to use in WSL"
+                ;;
+        esac
+    else
+        echo -e "${RED}✗ Device not found${NC}"
+        echo "Make sure the fingerprint reader is working properly."
+    fi
+}
+
+# Main script logic
+case "${1:-}" in
+    --attach)
+        attach_device
+        ;;
+    --detach)
+        detach_device
+        ;;
+    --status)
+        show_status
+        ;;
+    "")
+        show_status
+        echo
+        echo "Use --attach or --detach to manage the device"
+        ;;
+    *)
+        usage
+        ;;
+esac

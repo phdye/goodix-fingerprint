@@ -1,0 +1,26 @@
+$ scripts/fingerprint --attach
+=== Attaching Goodix Fingerprint Device ===
+Target Device: 27c6:63ac (Goodix MOC Fingerprint)
+
+Step 1: Checking device availability...
+Running: usbipd list
+Connected:
+BUSID  VID:PID    DEVICE                                                        STATE
+1-10   27c6:63ac  Goodix MOC Fingerprint                                        Not shared
+1-11   0c45:672e  Integrated Webcam                                             Not shared
+1-14   8087:0026  Intel(R) Wireless Bluetooth(R)                                Not shared
+
+Persisted:
+GUID                                  DEVICE
+
+✓ Goodix device found
+BUSID: 1-10
+Current state: shared
+
+Unknown state: shared
+Step 2: Binding device...
+Running: usbipd bind --busid 1-10
+usbipd: error: Access denied; this operation requires administrator privileges.
+✗ Failed to bind device
+Make sure you're running this script with administrator privileges
+

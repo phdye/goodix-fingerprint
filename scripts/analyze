@@ -1,0 +1,326 @@
+#!/bin/bash
+# scripts/analyze-device.sh
+# Comprehensive analysis script for Goodix fingerprint device
+
+set -e  # Exit on any error
+
+# Configuration - Updated for actual device
+DEVICE_VID="27c6"
+DEVICE_PID="63ac"
+DEVICE_ID="${DEVICE_VID}:${DEVICE_PID}"
+DEVICE_NAME="Goodix MOC Fingerprint"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Output directory for analysis results
+OUTPUT_DIR="/tmp/goodix-analysis"
+mkdir -p "$OUTPUT_DIR"
+
+echo -e "${BLUE}=== Goodix Fingerprint Reader Device Analysis ===${NC}"
+echo "Target Device: $DEVICE_ID ($DEVICE_NAME)"
+echo "Analysis Date: $(date)"
+echo "Output Directory: $OUTPUT_DIR"
+echo
+
+# Function to check command availability
+check_command() {
+    if command -v "$1" >/dev/null 2>&1; then
+        echo -e "${GREEN}✓${NC} $1 available"
+        return 0
+    else
+        echo -e "${RED}✗${NC} $1 not available"
+        return 1
+    fi
+}
+
+# Function to save output to file
+save_output() {
+    local filename="$1"
+    local content="$2"
+    echo "$content" > "$OUTPUT_DIR/$filename"
+    echo -e "${GREEN}  → Saved to $OUTPUT_DIR/$filename${NC}"
+}
+
+echo -e "${YELLOW}=== System Check ===${NC}"
+
+# Check required tools
+TOOLS_AVAILABLE=true
+check_command "lsusb" || TOOLS_AVAILABLE=false
+check_command "hexdump" || TOOLS_AVAILABLE=false
+
+if [ "$TOOLS_AVAILABLE" = false ]; then
+    echo
+    echo -e "${YELLOW}Missing tools can be installed with:${NC}"
+    echo "sudo apt update && sudo apt install usbutils"
+fi
+echo
+
+# 1. USB Device Detection
+echo -e "${YELLOW}=== 1. USB Device Detection ===${NC}"
+
+if command -v lsusb >/dev/null 2>&1; then
+    echo "All USB devices:"
+    USB_LIST=$(lsusb)
+    echo "$USB_LIST"
+    save_output "usb_devices_all.txt" "$USB_LIST"
+    echo
+    
+    echo "Searching for Goodix device..."
+    GOODIX_USB=$(lsusb -d "$DEVICE_ID" 2>/dev/null || echo "")
+    if [ -n "$GOODIX_USB" ]; then
+        echo -e "${GREEN}✓ Goodix device found:${NC} $GOODIX_USB"
+        save_output "goodix_device.txt" "$GOODIX_USB"
+    else
+        echo -e "${RED}✗ Goodix device not found${NC}"
+        echo "Device might not be attached to WSL or not recognized"
+        save_output "goodix_device.txt" "Device not found"
+    fi
+else
+    echo -e "${RED}✗ lsusb not available${NC}"
+fi
+echo
+
+# 2. Detailed USB Descriptors
+echo -e "${YELLOW}=== 2. USB Device Descriptors ===${NC}"
+
+if [ -n "$GOODIX_USB" ] && command -v lsusb >/dev/null 2>&1; then
+    echo "Capturing detailed USB descriptors..."
+    USB_DESCRIPTORS=$(lsusb -v -d "$DEVICE_ID" 2>&1 || echo "Failed to get descriptors")
+    echo "$USB_DESCRIPTORS" | head -30  # Show first 30 lines
+    echo "... (truncated, see full output in file)"
+    save_output "usb_descriptors_full.txt" "$USB_DESCRIPTORS"
+    
+    echo
+    echo "Key descriptor information:"
+    echo "$USB_DESCRIPTORS" | grep -E "(idVendor|idProduct|bcdDevice|iManufacturer|iProduct|bInterfaceClass|bInterfaceProtocol)" || echo "No key info found"
+else
+    echo -e "${YELLOW}⚠ Skipping detailed descriptors (device not found or lsusb unavailable)${NC}"
+fi
+echo
+
+# 3. HID Device Analysis
+echo -e "${YELLOW}=== 3. HID Device Analysis ===${NC}"
+
+if [ -d "/sys/class/hidraw" ]; then
+    echo "HID raw devices available:"
+    HID_DEVICES=$(ls -la /sys/class/hidraw/ 2>/dev/null || echo "None")
+    echo "$HID_DEVICES"
+    save_output "hid_devices.txt" "$HID_DEVICES"
+    echo
+    
+    # Look for Goodix-specific HID devices
+    echo "Searching for Goodix HID interfaces..."
+    GOODIX_HID_FOUND=false
+    
+    for hidraw in /sys/class/hidraw/hidraw*/; do
+        if [ -f "$hidraw/device/uevent" ]; then
+            UEVENT_CONTENT=$(cat "$hidraw/device/uevent" 2>/dev/null || echo "")
+            if echo "$UEVENT_CONTENT" | grep -q "PRODUCT=$DEVICE_VID/$DEVICE_PID/" 2>/dev/null; then
+                HID_DEV=$(basename "$hidraw")
+                echo -e "${GREEN}✓ Found Goodix HID device: $HID_DEV${NC}"
+                echo "  Path: $hidraw"
+                
+                # Save uevent info
+                save_output "goodix_${HID_DEV}_uevent.txt" "$UEVENT_CONTENT"
+                
+                # Get report descriptor if available
+                if [ -f "$hidraw/device/report_descriptor" ]; then
+                    echo "  Report descriptor available"
+                    REPORT_DESC_HEX=$(hexdump -C "$hidraw/device/report_descriptor" 2>/dev/null || echo "Failed to read")
+                    echo "  Preview (first 8 lines):"
+                    echo "$REPORT_DESC_HEX" | head -8 | sed 's/^/    /'
+                    
+                    # Save full report descriptor
+                    cp "$hidraw/device/report_descriptor" "$OUTPUT_DIR/goodix_${HID_DEV}_report_descriptor.bin" 2>/dev/null || echo "Failed to copy"
+                    save_output "goodix_${HID_DEV}_report_descriptor_hex.txt" "$REPORT_DESC_HEX"
+                else
+                    echo "  No report descriptor found"
+                fi
+                
+                # Check device permissions
+                if [ -c "/dev/$HID_DEV" ]; then
+                    DEV_PERMS=$(ls -l "/dev/$HID_DEV" 2>/dev/null || echo "")
+                    echo "  Device permissions: $DEV_PERMS"
+                    save_output "goodix_${HID_DEV}_permissions.txt" "$DEV_PERMS"
+                else
+                    echo "  Device node /dev/$HID_DEV not found"
+                fi
+                
+                GOODIX_HID_FOUND=true
+                echo
+            fi
+        fi
+    done
+    
+    if [ "$GOODIX_HID_FOUND" = false ]; then
+        echo -e "${YELLOW}⚠ No Goodix HID devices found${NC}"
+        echo "This might indicate:"
+        echo "- Device not properly attached to WSL"
+        echo "- Driver not loaded"
+        echo "- Device not recognized as HID"
+    fi
+else
+    echo -e "${RED}✗ HID subsystem not available${NC}"
+    echo "Path /sys/class/hidraw not found"
+fi
+echo
+
+# 4. Kernel Module Information
+echo -e "${YELLOW}=== 4. Kernel Module Information ===${NC}"
+
+echo "Loaded HID-related modules:"
+HID_MODULES=$(lsmod | grep -E "(hid|usbhid)" 2>/dev/null || echo "None found")
+echo "$HID_MODULES"
+save_output "hid_modules.txt" "$HID_MODULES"
+echo
+
+echo "USB-related modules:"
+USB_MODULES=$(lsmod | grep -E "usb" | head -10 2>/dev/null || echo "None found")
+echo "$USB_MODULES"
+save_output "usb_modules.txt" "$USB_MODULES"
+echo
+
+# 5. System Logs Analysis
+echo -e "${YELLOW}=== 5. System Logs Analysis ===${NC}"
+
+echo "Recent USB/HID related messages from dmesg:"
+DMESG_USB=$(dmesg | grep -i -E "(usb|hid|goodix|27c6)" | tail -20 2>/dev/null || echo "None found")
+echo "$DMESG_USB"
+save_output "dmesg_usb_hid.txt" "$DMESG_USB"
+echo
+
+# 6. libfprint Compatibility Check
+echo -e "${YELLOW}=== 6. libfprint Compatibility Check ===${NC}"
+
+if command -v fprintd-list >/dev/null 2>&1; then
+    echo "Testing libfprint device detection..."
+    FPRINT_LIST=$(fprintd-list 2>&1 || echo "")
+    echo "$FPRINT_LIST"
+    save_output "libfprint_devices.txt" "$FPRINT_LIST"
+    
+    if echo "$FPRINT_LIST" | grep -q -i goodix; then
+        echo -e "${GREEN}✓ Device detected by libfprint${NC}"
+    else
+        echo -e "${YELLOW}⚠ Device not detected by libfprint${NC}"
+        echo "This is expected for the MOC device - it may need a custom driver"
+    fi
+elif command -v apt >/dev/null 2>&1; then
+    echo -e "${YELLOW}libfprint not installed${NC}"
+    echo "To install: sudo apt install fprintd libfprint-2-2"
+    save_output "libfprint_devices.txt" "libfprint not installed"
+else
+    echo -e "${YELLOW}Cannot check libfprint availability${NC}"
+    save_output "libfprint_devices.txt" "Cannot check - no package manager"
+fi
+echo
+
+# 7. Power Management Check
+echo -e "${YELLOW}=== 7. Power Management Check ===${NC}"
+
+if [ -n "$GOODIX_USB" ]; then
+    # Try to find USB device path in sysfs
+    USB_BUS_DEV=$(echo "$GOODIX_USB" | grep -o "Bus [0-9]\+ Device [0-9]\+" | awk '{printf "%03d/%03d", $2, $4}')
+    if [ -n "$USB_BUS_DEV" ]; then
+        echo "USB Bus/Device: $USB_BUS_DEV"
+        
+        # Look for power management info
+        USB_SYSFS="/sys/bus/usb/devices/"
+        echo "Checking USB power management..."
+        
+        for dev in $USB_SYSFS*/; do
+            if [ -f "$dev/idVendor" ] && [ -f "$dev/idProduct" ]; then
+                DEV_VID=$(cat "$dev/idVendor" 2>/dev/null || echo "")
+                DEV_PID=$(cat "$dev/idProduct" 2>/dev/null || echo "")
+                if [ "$DEV_VID" = "$DEVICE_VID" ] && [ "$DEV_PID" = "$DEVICE_PID" ]; then
+                    echo "Found device in sysfs: $(basename "$dev")"
+                    
+                    # Power state
+                    if [ -f "$dev/power/control" ]; then
+                        POWER_CONTROL=$(cat "$dev/power/control" 2>/dev/null || echo "unknown")
+                        echo "Power control: $POWER_CONTROL"
+                    fi
+                    
+                    # Autosuspend
+                    if [ -f "$dev/power/autosuspend_delay_ms" ]; then
+                        AUTOSUSPEND=$(cat "$dev/power/autosuspend_delay_ms" 2>/dev/null || echo "unknown")
+                        echo "Autosuspend delay: ${AUTOSUSPEND}ms"
+                    fi
+                    break
+                fi
+            fi
+        done
+    fi
+else
+    echo -e "${YELLOW}⚠ Cannot check power management (device not found)${NC}"
+fi
+echo
+
+# 8. Generate Summary Report
+echo -e "${YELLOW}=== 8. Analysis Summary ===${NC}"
+
+SUMMARY="
+Goodix Fingerprint Device Analysis Summary
+=========================================
+
+Device: $DEVICE_ID ($DEVICE_NAME)
+Date: $(date)
+
+USB Detection: $([ -n "$GOODIX_USB" ] && echo "✓ Found" || echo "✗ Not Found")
+HID Interface: $([ "$GOODIX_HID_FOUND" = true ] && echo "✓ Available" || echo "✗ Not Available")
+libfprint: $(command -v fprintd-list >/dev/null 2>&1 && echo "Installed" || echo "Not Installed")
+
+Key Findings:
+"
+
+if [ -n "$GOODIX_USB" ]; then
+    SUMMARY="$SUMMARY
+- USB device successfully detected and attached to WSL
+- Device details: $GOODIX_USB"
+else
+    SUMMARY="$SUMMARY
+- USB device NOT detected in Linux/WSL
+- Check if device is attached with: ./scripts/fingerprint --attach"
+fi
+
+if [ "$GOODIX_HID_FOUND" = true ]; then
+    SUMMARY="$SUMMARY
+- HID interface available for driver development
+- Report descriptors captured for analysis"
+else
+    SUMMARY="$SUMMARY
+- HID interface not available
+- May need custom driver or device initialization"
+fi
+
+SUMMARY="$SUMMARY
+
+Next Steps:
+1. If USB not detected: Run ./scripts/fingerprint --attach
+2. If HID not available: Check device drivers and initialization
+3. Review captured files in: $OUTPUT_DIR
+4. Begin Rust driver implementation
+
+Files Generated:
+$(ls -1 "$OUTPUT_DIR" | sed 's/^/- /')"
+
+echo "$SUMMARY"
+save_output "analysis_summary.txt" "$SUMMARY"
+
+echo
+echo -e "${GREEN}=== Analysis Complete ===${NC}"
+echo "All analysis files saved to: $OUTPUT_DIR"
+echo
+echo "Key files to review:"
+echo "- analysis_summary.txt (this summary)"
+echo "- usb_descriptors_full.txt (complete USB info)"
+echo "- goodix_*_report_descriptor*.txt (HID report descriptors)"
+echo
+echo "To start driver development:"
+echo "1. Review the HID report descriptor"
+echo "2. Check the implementation plan: doc/Implementation-Plan.md"
+echo "3. Update device IDs if needed (27c6:63ac vs 27c6:5395)"
